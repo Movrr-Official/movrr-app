@@ -9,13 +9,15 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 
+export const metadata = { referrer: "no-referrer", robots: { index: false, follow: false } } as const;
+
 export default async function ConfirmRecoveryPage({
   searchParams,
 }: {
   searchParams: Promise<{ token_hash?: string }>;
 }) {
   const tokenHash = (await searchParams).token_hash;
-  if (!tokenHash) redirect("/auth/signin?error=invalid_recovery_link");
+  if (typeof tokenHash !== "string" || !/^[A-Za-z0-9_-]{20,512}$/.test(tokenHash)) redirect("/auth/forgot-password?error=invalid");
 
   const action = confirmPasswordRecovery.bind(null, tokenHash);
   return (

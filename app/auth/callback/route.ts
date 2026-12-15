@@ -11,7 +11,12 @@ export async function GET(request: NextRequest) {
     return NextResponse.redirect(new URL("/auth/signin", origin));
   }
 
-  const response = NextResponse.redirect(new URL(next, APP_URL));
+  // A caller-supplied next path is never proof of password recovery.
+  if (next === "/auth/reset-password") {
+    return NextResponse.redirect(new URL("/auth/forgot-password?error=expired", APP_URL));
+  }
+  const destination = new URL(next.startsWith("/") && !next.startsWith("//") && !next.includes("\\") ? next : "/", APP_URL);
+  const response = NextResponse.redirect(destination.origin === new URL(APP_URL).origin ? destination : new URL("/", APP_URL));
   const supabase = createServerClient(NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY, {
     cookies: {
       getAll() {
@@ -25,19 +30,7 @@ export async function GET(request: NextRequest) {
     },
   });
 
-  await supabase.auth.exchangeCodeForSession(code);
-
-  if (next === "/auth/reset-password") {
-    response.cookies.set({
-      name: "movrr-password-recovery",
-      value: "1",
-      httpOnly: true,
-      sameSite: "lax",
-      secure: APP_URL.startsWith("https://"),
-      path: "/auth/reset-password",
-      maxAge: 60 * 15,
-    });
-  }
-
+  const { error } = await supabase.auth.exchangeCodeForSession(code);
+  if (error) return NextResponse.redirect(new URL("/auth/signin?error=auth_callback_failed", APP_URL));
   return response;
 }

@@ -1,15 +1,10 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { cookies } from "next/headers";
+import { clearRecoveryCookies, recoveryClient } from "@/lib/password-recovery";
 import { redirect } from "next/navigation";
 import { createSupabaseServerClient } from "@/lib/supabase-server";
-import { createSupabaseAdminClient } from "@/lib/supabase-admin";
-import { APP_URL } from "@/lib/env";
-import {
-  sendPasswordChangedEmail,
-  sendPasswordResetEmail,
-} from "@/lib/email/send-auth-email";
+import { sendPasswordChangedEmail } from "@/lib/email/send-auth-email";
 
 export async function signInWithPassword(
   _prevState: { success: boolean; error?: string },
@@ -29,111 +24,33 @@ export async function signInWithPassword(
   return { success: true, error: "" };
 }
 
-export async function sendPasswordReset(
-  _prevState: { success: boolean; error?: string },
-  formData: FormData,
-) {
-  const email = String(formData.get("email") ?? "").trim().toLowerCase();
-  const redirectTo = `${APP_URL}/auth/callback?next=/auth/reset-password`;
-  const admin = createSupabaseAdminClient();
-  const { data, error } = await admin.auth.admin.generateLink({
-    type: "recovery",
-    email,
-    options: { redirectTo },
-  });
-
-  if (!error && data.properties?.hashed_token) {
-    const resetUrl = new URL("/auth/confirm", APP_URL);
-    resetUrl.searchParams.set("token_hash", data.properties.hashed_token);
-    const delivery = await sendPasswordResetEmail(
-      email,
-      resetUrl.toString(),
-    );
-    if (delivery.sent) return { success: true, error: "" };
-    // An ambiguous provider failure may already have accepted the message.
-    // A later request reuses the same provider idempotency window safely.
-    if (delivery.reason === "failed") return { success: true, error: "" };
-  }
-
-  // Preserve the existing Supabase SMTP path during staged rollout or provider
-  // disruption. The public response remains generic to prevent account discovery.
-  const supabase = await createSupabaseServerClient();
-  await supabase.auth.resetPasswordForEmail(email, { redirectTo });
-
-  if (error) {
-    console.warn("Password recovery link could not be generated", {
-      status: error.status,
-    });
-  }
-
-  return { success: true, error: "" };
-}
-
-export async function confirmPasswordRecovery(
-  tokenHash: string,
-  _formData: FormData,
-): Promise<void> {
-  void _formData;
+export async function confirmPasswordRecovery(tokenHash: string): Promise<void> {
   if (!/^[A-Za-z0-9_-]{20,512}$/.test(tokenHash)) {
-    redirect("/auth/signin?error=invalid_recovery_link");
+    redirect("/auth/forgot-password?error=invalid");
   }
-
-  const supabase = await createSupabaseServerClient();
-  const { error } = await supabase.auth.verifyOtp({
-    token_hash: tokenHash,
-    type: "recovery",
-  });
-  if (error) {
-    redirect("/auth/signin?error=expired_recovery_link");
-  }
-
-  const cookieStore = await cookies();
-  cookieStore.set({
-    name: "movrr-password-recovery",
-    value: "1",
-    httpOnly: true,
-    sameSite: "lax",
-    secure: APP_URL.startsWith("https://"),
-    path: "/auth/reset-password",
-    maxAge: 60 * 15,
-  });
+  const client = await recoveryClient();
+  const { data, error } = await client.auth.verifyOtp({ token_hash: tokenHash, type: "recovery" });
+  if (error || !data.session) redirect("/auth/forgot-password?error=expired");
   redirect("/auth/reset-password");
 }
 
-export async function updatePassword(formData: FormData): Promise<void> {
-  const password = String(formData.get("password") ?? "");
-  const cookieStore = await cookies();
-  const recoveryAllowed = cookieStore.get("movrr-password-recovery")?.value === "1";
-  if (!recoveryAllowed) {
-    throw new Error("Password reset session is not valid.");
+export async function finishRecovery(expectedUser: string, password: string, confirmation: string) {
+  if (typeof password !== "string" || password.length < 8 || password !== confirmation) {
+    return "Enter matching passwords of at least eight characters.";
   }
+  const client = await recoveryClient();
+  const { data: { user }, error } = await client.auth.getUser();
+  if (error || !user || user.id !== expectedUser) redirect("/auth/forgot-password?error=expired");
 
-  const supabase = await createSupabaseServerClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  if (!user) {
-    throw new Error("Authentication required.");
+  const result = await client.auth.updateUser({ password });
+  if (result.error) {
+    if (result.error.status === 401) redirect("/auth/forgot-password?error=expired");
+    if (result.error.code === "same_password") return "Choose a password you haven’t used before.";
+    if (result.error.code === "weak_password") return "Choose a stronger password and try again.";
+    return "We couldn’t update your password. Please try again.";
   }
-
-  const { error } = await supabase.auth.updateUser({ password });
-
-  if (error) {
-    throw new Error(error.message);
-  }
-
-  if (user.email) {
-    // A delivery failure must never roll back a successful password change.
-    await sendPasswordChangedEmail(user.id, user.email);
-  }
-
-  cookieStore.set({
-    name: "movrr-password-recovery",
-    value: "0",
-    path: "/auth/reset-password",
-    maxAge: 0,
-    httpOnly: true,
-    sameSite: "lax",
-  });
+  await client.auth.signOut({ scope: "local" }).catch(() => undefined);
+  await clearRecoveryCookies();
+  if (user.email) await sendPasswordChangedEmail(user.id, user.email).catch(() => undefined);
+  redirect("/auth/reset-password/complete");
 }

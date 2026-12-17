@@ -2,7 +2,7 @@ import "server-only";
 
 import { createHash } from "crypto";
 import { RESEND_API_KEY, SYSTEM_EMAIL } from "@/lib/env";
-import { passwordChangedEmail, passwordResetEmail } from "./templates";
+import { passwordChangedEmail } from "./templates";
 
 type SendResult = { sent: true } | { sent: false; reason: "not_configured" | "failed" };
 
@@ -60,14 +60,6 @@ async function send(
     });
     return { sent: false, reason: "failed" };
   }
-}
-
-export function sendPasswordResetEmail(email: string, resetUrl: string) {
-  return send(
-    email,
-    passwordResetEmail({ resetUrl }),
-    idempotencyKey("password-reset", email, 300_000),
-  );
 }
 
 export function sendPasswordChangedEmail(userId: string, email: string) {
